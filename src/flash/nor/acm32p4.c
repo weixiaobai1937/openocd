@@ -830,13 +830,15 @@ static unsigned int acm32p4_count_sectors(uint32_t size)
 	return n;
 }
 
-/* Optional XIP so default_flash_read can mmap via bank->base. Non-fatal. */
-static void acm32p4_probe_try_xip(struct flash_bank *bank)
+/* Restore XIP after command-mode erase/write (or enable after probe). Non-fatal. */
+static void acm32p4_xip_restore(struct flash_bank *bank)
 {
 	struct acm32p4_flash_bank *info = bank->driver_priv;
 	struct target *t = bank->target;
 	uint8_t first;
 	int r;
+
+	alive_sleep(1);
 
 	if (info->quad_ok) {
 		r = acm32p4_xip_setup(bank, ACM32P4_CMD_QREAD, ACM32P4_XIP_QUAD_CFG);
@@ -860,33 +862,6 @@ static void acm32p4_probe_try_xip(struct flash_bank *bank)
 	r = target_read_u8(t, bank->base, &first);
 	if (r != ERROR_OK || first == 0x00)
 		LOG_WARNING("acm32p4: single XIP verify failed; SPI command read remains available");
-}
-
-/* Silence -Wunused-function until Task 4 wires erase/write. */
-static void acm32p4_task4_keep(void) __attribute__((unused));
-static void acm32p4_task4_keep(void)
-{
-	(void)acm32p4_spi_cmd_addr;
-	(void)acm32p4_nor_wren;
-	(void)acm32p4_nor_wait_busy;
-	(void)acm32p4_xip_disable;
-	(void)acm32p4_erase_cmd_for_offset;
-}
-
-/* Stubs for erase/write — real logic in Task 4 */
-static int acm32p4_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
-{
-	(void)bank; (void)first; (void)last;
-	LOG_ERROR("acm32p4: erase not implemented yet");
-	return ERROR_FLASH_OPER_UNSUPPORTED;
-}
-
-static int acm32p4_write(struct flash_bank *bank, const uint8_t *buffer,
-			 uint32_t offset, uint32_t count)
-{
-	(void)bank; (void)buffer; (void)offset; (void)count;
-	LOG_ERROR("acm32p4: write not implemented yet");
-	return ERROR_FLASH_OPER_UNSUPPORTED;
 }
 
 static int acm32p4_probe(struct flash_bank *bank)
@@ -959,7 +934,7 @@ static int acm32p4_probe(struct flash_bank *bank)
 	LOG_INFO("ACM32P4 SPI NOR JEDEC 0x%06" PRIx32 " size %" PRIu32,
 		 info->jedec_id, size);
 
-	acm32p4_probe_try_xip(bank);
+	acm32p4_xip_restore(bank);
 	return ERROR_OK;
 }
 
@@ -970,6 +945,213 @@ static int acm32p4_auto_probe(struct flash_bank *bank)
 	if (info->probed)
 		return ERROR_OK;
 	return acm32p4_probe(bank);
+}
+
+static int acm32p4_erase_one(struct flash_bank *bank, unsigned int sector)
+{
+	uint32_t offset = bank->sectors[sector].offset;
+	uint8_t cmd = acm32p4_erase_cmd_for_offset(offset);
+	int r;
+
+	r = acm32p4_xip_disable(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_nor_wren(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_cmd_addr(bank, cmd, offset);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cs_release(bank);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_nor_wait_busy(bank, ACM32P4_NOR_BUSY_TIMEOUT_MS);
+}
+
+static int acm32p4_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
+{
+	struct target *target = bank->target;
+	int r;
+
+	LOG_DEBUG("acm32p4: erase sectors %u..%u", first, last);
+
+	if (target->state != TARGET_HALTED) {
+		LOG_ERROR("acm32p4: target not halted");
+		return ERROR_TARGET_NOT_HALTED;
+	}
+
+	r = acm32p4_auto_probe(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	if (last < first || last >= bank->num_sectors) {
+		LOG_ERROR("acm32p4: flash sector invalid");
+		return ERROR_FLASH_SECTOR_INVALID;
+	}
+
+	for (unsigned int sector = first; sector <= last; sector++) {
+		if (bank->sectors[sector].is_protected) {
+			LOG_ERROR("acm32p4: flash sector %u protected", sector);
+			return ERROR_FAIL;
+		}
+	}
+
+	for (unsigned int sector = first; sector <= last; sector++) {
+		r = acm32p4_erase_one(bank, sector);
+		if (r != ERROR_OK) {
+			LOG_ERROR("acm32p4: sector %u erase failed", sector);
+			(void)acm32p4_cs_release(bank);
+			acm32p4_xip_restore(bank);
+			return r;
+		}
+		bank->sectors[sector].is_erased = 1;
+		keep_alive();
+	}
+
+	acm32p4_xip_restore(bank);
+	return ERROR_OK;
+}
+
+static int acm32p4_write(struct flash_bank *bank, const uint8_t *buffer,
+			 uint32_t offset, uint32_t count)
+{
+	struct target *target = bank->target;
+	int r;
+
+	LOG_DEBUG("acm32p4: write offset=0x%08" PRIx32 " count=0x%08" PRIx32,
+		  offset, count);
+
+	if (target->state != TARGET_HALTED) {
+		LOG_ERROR("acm32p4: target not halted");
+		return ERROR_TARGET_NOT_HALTED;
+	}
+
+	r = acm32p4_auto_probe(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	if (count == 0)
+		return ERROR_OK;
+
+	if (offset + count > bank->size) {
+		LOG_ERROR("acm32p4: write past end of flash");
+		return ERROR_FLASH_DST_OUT_OF_BANK;
+	}
+
+	for (unsigned int sector = 0; sector < bank->num_sectors; sector++) {
+		if ((offset < (bank->sectors[sector].offset + bank->sectors[sector].size))
+		    && ((offset + count - 1) >= bank->sectors[sector].offset)
+		    && bank->sectors[sector].is_protected) {
+			LOG_ERROR("acm32p4: flash sector %u protected", sector);
+			return ERROR_FAIL;
+		}
+	}
+
+	r = acm32p4_xip_disable(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	while (count > 0) {
+		uint32_t page_off = offset % ACM32P4_PAGE_SIZE;
+		uint32_t chunk = ACM32P4_PAGE_SIZE - page_off;
+
+		if (chunk > count)
+			chunk = count;
+
+		r = acm32p4_nor_wren(bank);
+		if (r != ERROR_OK)
+			goto fail;
+		r = acm32p4_spi_cmd_addr(bank, ACM32P4_CMD_PP, offset);
+		if (r != ERROR_OK)
+			goto fail;
+		r = acm32p4_spi_write(bank, buffer, chunk);
+		if (r != ERROR_OK) {
+			(void)acm32p4_cs_release(bank);
+			goto fail;
+		}
+		r = acm32p4_cs_release(bank);
+		if (r != ERROR_OK)
+			goto fail;
+		r = acm32p4_nor_wait_busy(bank, ACM32P4_PP_TIMEOUT_MS);
+		if (r != ERROR_OK)
+			goto fail;
+
+		buffer += chunk;
+		offset += chunk;
+		count -= chunk;
+		keep_alive();
+	}
+
+	acm32p4_xip_restore(bank);
+	return ERROR_OK;
+
+fail:
+	(void)acm32p4_cs_release(bank);
+	acm32p4_xip_restore(bank);
+	return r;
+}
+
+/* SPI READ 0x03 fallback when XIP memory map is unavailable. */
+static int acm32p4_spi_read_data(struct flash_bank *bank, uint8_t *buffer,
+				 uint32_t offset, uint32_t count)
+{
+	int r;
+
+	r = acm32p4_xip_disable(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	while (count > 0) {
+		uint32_t chunk = count;
+
+		if (chunk > ACM32P4_PAGE_SIZE)
+			chunk = ACM32P4_PAGE_SIZE;
+
+		r = acm32p4_spi_cmd_addr(bank, ACM32P4_CMD_READ, offset);
+		if (r != ERROR_OK)
+			return r;
+		r = acm32p4_spi_read(bank, buffer, chunk);
+		if (r != ERROR_OK) {
+			(void)acm32p4_cs_release(bank);
+			return r;
+		}
+		r = acm32p4_cs_release(bank);
+		if (r != ERROR_OK)
+			return r;
+
+		buffer += chunk;
+		offset += chunk;
+		count -= chunk;
+		keep_alive();
+	}
+
+	return ERROR_OK;
+}
+
+static int acm32p4_read(struct flash_bank *bank, uint8_t *buffer,
+			uint32_t offset, uint32_t count)
+{
+	int r;
+
+	r = acm32p4_auto_probe(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	if (offset + count > bank->size) {
+		LOG_ERROR("acm32p4: read past end of flash");
+		return ERROR_FLASH_DST_OUT_OF_BANK;
+	}
+
+	/* Prefer XIP memory-mapped read via bank->base */
+	r = target_read_buffer(bank->target, bank->base + offset, count, buffer);
+	if (r == ERROR_OK)
+		return ERROR_OK;
+
+	LOG_DEBUG("acm32p4: XIP read failed (%d), falling back to SPI READ", r);
+
+	r = acm32p4_spi_read_data(bank, buffer, offset, count);
+	acm32p4_xip_restore(bank);
+	return r;
 }
 
 static int get_acm32p4_info(struct flash_bank *bank, struct command_invocation *cmd)
@@ -988,7 +1170,7 @@ const struct flash_driver acm32p4_flash = {
 	.flash_bank_command = acm32p4_flash_bank_command,
 	.erase = acm32p4_erase,
 	.write = acm32p4_write,
-	.read = default_flash_read,
+	.read = acm32p4_read,
 	.probe = acm32p4_probe,
 	.auto_probe = acm32p4_auto_probe,
 	.erase_check = default_flash_blank_check,
