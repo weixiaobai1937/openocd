@@ -109,7 +109,635 @@ FLASH_BANK_COMMAND_HANDLER(acm32p4_flash_bank_command)
 	return ERROR_OK;
 }
 
-/* Stubs for Task 1 — real logic in later tasks */
+/* ---- MMIO helpers (host-side via DAP) ---- */
+
+static int acm32p4_read32(struct target *t, uint32_t addr, uint32_t *v)
+{
+	return target_read_u32(t, addr, v);
+}
+
+static int acm32p4_write32(struct target *t, uint32_t addr, uint32_t v)
+{
+	return target_write_u32(t, addr, v);
+}
+
+static int acm32p4_rmw32(struct target *t, uint32_t addr, uint32_t clear, uint32_t set)
+{
+	uint32_t v;
+	int r = acm32p4_read32(t, addr, &v);
+
+	if (r != ERROR_OK)
+		return r;
+	v = (v & ~clear) | set;
+	return acm32p4_write32(t, addr, v);
+}
+
+static int acm32p4_cs_select(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	uint32_t bit = 1U << info->cs.pin;
+
+	return acm32p4_rmw32(bank->target, info->cs.gpio_base + ACM32P4_GPIO_ODATA, bit, 0);
+}
+
+static int acm32p4_cs_release(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	uint32_t bit = 1U << info->cs.pin;
+
+	return acm32p4_rmw32(bank->target, info->cs.gpio_base + ACM32P4_GPIO_ODATA, 0, bit);
+}
+
+/* pin < 8: AF0/DS0; pin >= 8: AF1/DS1 — matches FlashPrg.c CFG_PIN_AF */
+static int acm32p4_cfg_pin_af(struct target *t, const struct acm32p4_pin *p, uint32_t pull)
+{
+	uint32_t base = p->gpio_base;
+	uint32_t pin = p->pin;
+	uint32_t af = p->af;
+	int r;
+
+	if (pin < 8) {
+		r = acm32p4_rmw32(t, base + ACM32P4_GPIO_AF0,
+				  0xFU << (pin * 4), af << (pin * 4));
+		if (r != ERROR_OK)
+			return r;
+		r = acm32p4_rmw32(t, base + ACM32P4_GPIO_DS0,
+				  0xFU << (pin * 4),
+				  ACM32P4_GPIO_DRIVE_LEVEL2 << (pin * 4));
+		if (r != ERROR_OK)
+			return r;
+	} else {
+		uint32_t p8 = pin - 8;
+
+		r = acm32p4_rmw32(t, base + ACM32P4_GPIO_AF1,
+				  0xFU << (p8 * 4), af << (p8 * 4));
+		if (r != ERROR_OK)
+			return r;
+		r = acm32p4_rmw32(t, base + ACM32P4_GPIO_DS1,
+				  0xFU << (p8 * 4),
+				  ACM32P4_GPIO_DRIVE_LEVEL2 << (p8 * 4));
+		if (r != ERROR_OK)
+			return r;
+	}
+
+	r = acm32p4_rmw32(t, base + ACM32P4_GPIO_MD,
+			  0x3U << (pin * 2), ACM32P4_GPIO_MODE_AF_PP << (pin * 2));
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_rmw32(t, base + ACM32P4_GPIO_PUPD,
+			     0x3U << (pin * 2), pull << (pin * 2));
+}
+
+/* ---- SPI byte transfer (hardware CS0 inside; software CS via ODATA) ---- */
+
+static int acm32p4_spi_write(struct flash_bank *bank, const uint8_t *buf, uint32_t size)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t spi = info->spi_base;
+	uint32_t status;
+	int64_t deadline;
+	int r;
+
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_TX_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, 0, ACM32P4_SPI_TX_CTL_FIFO_RST);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, ACM32P4_SPI_TX_CTL_FIFO_RST, 0);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_BATCH, size);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, 0, ACM32P4_SPI_TX_CTL_EN);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, 0, ACM32P4_SPI_CS_CS0);
+	if (r != ERROR_OK)
+		return r;
+
+	for (uint32_t i = 0; i < size; i++) {
+		deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
+		while (1) {
+			r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
+			if (r != ERROR_OK)
+				return r;
+			if (!(status & ACM32P4_SPI_STATUS_TX_FULL))
+				break;
+			if (timeval_ms() >= deadline)
+				return ERROR_TARGET_TIMEOUT;
+		}
+		r = acm32p4_write32(t, spi + ACM32P4_SPI_DAT, buf[i]);
+		if (r != ERROR_OK)
+			return r;
+	}
+
+	deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
+	while (1) {
+		r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
+		if (r != ERROR_OK)
+			return r;
+		if (status & ACM32P4_SPI_STATUS_TX_BATCH)
+			break;
+		if (timeval_ms() >= deadline)
+			return ERROR_TARGET_TIMEOUT;
+	}
+
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_TX_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, ACM32P4_SPI_TX_CTL_EN, 0);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+}
+
+static int acm32p4_spi_read(struct flash_bank *bank, uint8_t *buf, uint32_t size)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t spi = info->spi_base;
+	uint32_t status;
+	int64_t deadline;
+	int r;
+
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_RX_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_BATCH, size);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, 0, ACM32P4_SPI_RX_CTL_EN);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, 0, ACM32P4_SPI_CS_CS0);
+	if (r != ERROR_OK)
+		return r;
+
+	for (uint32_t i = 0; i < size; i++) {
+		deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
+		while (1) {
+			r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
+			if (r != ERROR_OK)
+				return r;
+			if (!(status & ACM32P4_SPI_STATUS_RX_EMPTY))
+				break;
+			if (timeval_ms() >= deadline)
+				return ERROR_TARGET_TIMEOUT;
+		}
+		r = acm32p4_read32(t, spi + ACM32P4_SPI_DAT, &status);
+		if (r != ERROR_OK)
+			return r;
+		buf[i] = (uint8_t)status;
+	}
+
+	deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
+	while (1) {
+		r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
+		if (r != ERROR_OK)
+			return r;
+		if (status & ACM32P4_SPI_STATUS_RX_BATCH)
+			break;
+		if (timeval_ms() >= deadline)
+			return ERROR_TARGET_TIMEOUT;
+	}
+
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_RX_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, ACM32P4_SPI_RX_CTL_EN, 0);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+}
+
+/* ---- NOR command helpers ---- */
+
+static int acm32p4_spi_cmd(struct flash_bank *bank, uint8_t cmd)
+{
+	int r = acm32p4_cs_select(bank);
+
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_write(bank, &cmd, 1);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_cs_release(bank);
+}
+
+/* addr is 24-bit offset relative to flash device, NOT system base.
+ * Leaves software CS asserted; caller must acm32p4_cs_release().
+ */
+static int acm32p4_spi_cmd_addr(struct flash_bank *bank, uint8_t cmd, uint32_t addr)
+{
+	uint8_t buf[4];
+	int r;
+
+	buf[0] = cmd;
+	buf[1] = (uint8_t)(addr >> 16);
+	buf[2] = (uint8_t)(addr >> 8);
+	buf[3] = (uint8_t)addr;
+	r = acm32p4_cs_select(bank);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_spi_write(bank, buf, 4);
+}
+
+static int acm32p4_nor_wren(struct flash_bank *bank)
+{
+	return acm32p4_spi_cmd(bank, ACM32P4_CMD_WREN);
+}
+
+static int acm32p4_nor_read_sr(struct flash_bank *bank, uint8_t idx, uint8_t *val)
+{
+	uint8_t cmd;
+	int r;
+
+	switch (idx) {
+	case 1:
+		cmd = ACM32P4_CMD_RDSR1;
+		break;
+	case 2:
+		cmd = ACM32P4_CMD_RDSR2;
+		break;
+	default:
+		*val = 0xFF;
+		return ERROR_FAIL;
+	}
+
+	r = acm32p4_cs_select(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_write(bank, &cmd, 1);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_read(bank, val, 1);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_cs_release(bank);
+}
+
+static int acm32p4_nor_wait_busy(struct flash_bank *bank, int timeout_ms)
+{
+	int64_t deadline = timeval_ms() + timeout_ms;
+	uint8_t sr;
+	int r;
+
+	while (1) {
+		r = acm32p4_nor_read_sr(bank, 1, &sr);
+		if (r != ERROR_OK)
+			return r;
+		if (!(sr & ACM32P4_SR1_WIP))
+			return ERROR_OK;
+		if (timeval_ms() >= deadline)
+			return ERROR_TARGET_TIMEOUT;
+	}
+}
+
+static int acm32p4_nor_write_reg(struct flash_bank *bank, uint8_t cmd,
+				 const uint8_t *data, uint32_t len)
+{
+	int r = acm32p4_nor_wren(bank);
+
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cs_select(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_write(bank, &cmd, 1);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_write(bank, data, len);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_cs_release(bank);
+}
+
+static int acm32p4_nor_read_id(struct flash_bank *bank, uint8_t id[3])
+{
+	uint8_t cmd = ACM32P4_CMD_RDID;
+	int r;
+
+	r = acm32p4_cs_select(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_write(bank, &cmd, 1);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_spi_read(bank, id, 3);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_cs_release(bank);
+}
+
+static int acm32p4_nor_reset(struct flash_bank *bank)
+{
+	int r = acm32p4_spi_cmd(bank, ACM32P4_CMD_RSTEN);
+
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_spi_cmd(bank, ACM32P4_CMD_RST);
+}
+
+/* Dual strategy from FlashPrg.c: 0x31 write SR2, then 0x01 write SR1+SR2.
+ * QE failure returns ERROR_OK with info->quad_ok = false.
+ */
+static int acm32p4_nor_quad_enable(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	uint8_t sr2, qe, buf[2];
+	int r;
+
+	info->quad_ok = false;
+
+	r = acm32p4_nor_read_sr(bank, 2, &sr2);
+	if (r != ERROR_OK)
+		return r;
+	if (sr2 == 0xFF)
+		return ERROR_OK;
+	if (sr2 & ACM32P4_SR2_QE) {
+		info->quad_ok = true;
+		return ERROR_OK;
+	}
+
+	qe = ACM32P4_SR2_QE;
+	r = acm32p4_nor_write_reg(bank, ACM32P4_CMD_WRSR2, &qe, 1);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_nor_wait_busy(bank, ACM32P4_NOR_BUSY_TIMEOUT_MS);
+	if (r == ERROR_OK) {
+		r = acm32p4_nor_read_sr(bank, 2, &sr2);
+		if (r != ERROR_OK)
+			return r;
+		if (sr2 & ACM32P4_SR2_QE) {
+			info->quad_ok = true;
+			return ERROR_OK;
+		}
+	}
+
+	r = acm32p4_nor_read_sr(bank, 1, &buf[0]);
+	if (r != ERROR_OK)
+		return r;
+	buf[1] = ACM32P4_SR2_QE;
+	r = acm32p4_nor_write_reg(bank, ACM32P4_CMD_WRSR, buf, 2);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_nor_wait_busy(bank, ACM32P4_NOR_BUSY_TIMEOUT_MS);
+	if (r != ERROR_OK)
+		return ERROR_OK;
+	r = acm32p4_nor_read_sr(bank, 2, &sr2);
+	if (r != ERROR_OK)
+		return r;
+	if (sr2 & ACM32P4_SR2_QE)
+		info->quad_ok = true;
+	return ERROR_OK;
+}
+
+/* ---- XIP helpers (optional; used by probe / restore later) ---- */
+
+static int acm32p4_xip_setup(struct flash_bank *bank, uint8_t cmd, uint32_t memo_acc)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t pin = info->cs.pin;
+	uint32_t md_pos = pin * 2;
+	int r;
+
+	r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_MD,
+			  0x3U << md_pos, ACM32P4_GPIO_MODE_AF_PP << md_pos);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, info->spi_base + ACM32P4_SPI_CMD, cmd);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, info->spi_base + ACM32P4_SPI_ALTER_BYTE, 0);
+	if (r != ERROR_OK)
+		return r;
+	/* two-step XIP enable required by hardware */
+	r = acm32p4_write32(t, info->spi_base + ACM32P4_SPI_MEMO_ACC, memo_acc);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_rmw32(t, info->spi_base + ACM32P4_SPI_MEMO_ACC, 0, ACM32P4_SPI_XIP_EN);
+}
+
+static int acm32p4_xip_disable(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t pin = info->cs.pin;
+	uint32_t md_pos = pin * 2;
+	int r;
+
+	r = acm32p4_rmw32(t, info->spi_base + ACM32P4_SPI_MEMO_ACC, ACM32P4_SPI_XIP_EN, 0);
+	if (r != ERROR_OK)
+		return r;
+	return acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_MD,
+			     0x3U << md_pos, ACM32P4_GPIO_MODE_OUT_PP << md_pos);
+}
+
+/* Host-side Init sequence aligned with FlashPrg.c Init (no forced XIP at end). */
+static int acm32p4_hw_init(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t spi = info->spi_base;
+	uint32_t rcr, baud, pin, md_pos, pupd_pos, ds_pos, rst_bit;
+	uint8_t id[3];
+	int r;
+
+	if (t->state != TARGET_HALTED) {
+		LOG_ERROR("acm32p4: target not halted");
+		return ERROR_TARGET_NOT_HALTED;
+	}
+
+	/* 1) RC64M on; CCR1/CCR2 clear */
+	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RC64MCR, 0, BIT(0));
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_CCR1, 0);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_CCR2, 0);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+
+	/* 2) SPI reset: FLM does &= ~bit then |= bit — transplant as-is */
+	rst_bit = 1U << info->spi_rst_bit;
+	r = acm32p4_rmw32(t, info->spi_rst_reg, rst_bit, 0);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+	r = acm32p4_rmw32(t, info->spi_rst_reg, 0, rst_bit);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+
+	/* 3) unlock RCR + enable SYSCFG / EFUSE1 clocks */
+	r = acm32p4_read32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RCR, &rcr);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RCR,
+			    (rcr & 0xFFFFFFF0U) | (0xB5U << 8));
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_APB2ENR, 0, BIT(0));
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_APB1ENR2, 0, BIT(6));
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+
+	/* 4) SPI + GPIO clocks */
+	r = acm32p4_rmw32(t, info->spi_clk_en_reg, 0, 1U << info->spi_clk_en_bit);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, info->gpio_clk_en_reg, 0, info->gpio_clk_en_mask);
+	if (r != ERROR_OK)
+		return r;
+
+	/* 5) pin AF: SCK pulldown, others pullup */
+	r = acm32p4_cfg_pin_af(t, &info->mosi, ACM32P4_GPIO_PULLUP);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cfg_pin_af(t, &info->sck, ACM32P4_GPIO_PULLDOWN);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cfg_pin_af(t, &info->hold, ACM32P4_GPIO_PULLUP);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cfg_pin_af(t, &info->wp, ACM32P4_GPIO_PULLUP);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cfg_pin_af(t, &info->miso, ACM32P4_GPIO_PULLUP);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cfg_pin_af(t, &info->cs, ACM32P4_GPIO_PULLUP);
+	if (r != ERROR_OK)
+		return r;
+
+	/* 6) SPI master / mode0 / single-wire / MSB / baud=4 / IE=0 */
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CTL, 0,
+			  ACM32P4_SPI_CTL_IO_MODE | ACM32P4_SPI_CTL_MST_MODE);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CTL,
+			  ACM32P4_SPI_CTL_LSB_FIRST | ACM32P4_SPI_CTL_CPOL |
+			  ACM32P4_SPI_CTL_CPHA | ACM32P4_SPI_CTL_X_MODE, 0);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_read32(t, spi + ACM32P4_SPI_BAUD, &baud);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_BAUD, (baud & ~0xFFFFU) | 4);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_write32(t, spi + ACM32P4_SPI_IE, 0);
+	if (r != ERROR_OK)
+		return r;
+
+	/* 7) CS as GPIO output + drive + pullup + release */
+	pin = info->cs.pin;
+	md_pos = pin * 2;
+	pupd_pos = pin * 2;
+	ds_pos = (pin < 8) ? (pin * 4) : ((pin - 8) * 4);
+	r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_MD,
+			  0x3U << md_pos, ACM32P4_GPIO_MODE_OUT_PP << md_pos);
+	if (r != ERROR_OK)
+		return r;
+	if (pin < 8)
+		r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_DS0,
+				  0xFU << ds_pos, ACM32P4_GPIO_DRIVE_LEVEL2 << ds_pos);
+	else
+		r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_DS1,
+				  0xFU << ds_pos, ACM32P4_GPIO_DRIVE_LEVEL2 << ds_pos);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_PUPD,
+			  0x3U << pupd_pos, ACM32P4_GPIO_PULLUP << pupd_pos);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, info->cs.gpio_base + ACM32P4_GPIO_OTYP, 1U << pin, 0);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cs_release(bank);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+
+	/* 8) RX delay 1 HCLK */
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, 0, BIT(8));
+	if (r != ERROR_OK)
+		return r;
+
+	/* 9) exit continuous read → reset → read JEDEC ID */
+	r = acm32p4_spi_cmd(bank, ACM32P4_CMD_EXIT_CONT);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(1);
+	r = acm32p4_nor_reset(bank);
+	if (r != ERROR_OK)
+		return r;
+	alive_sleep(5);
+
+	r = acm32p4_nor_read_id(bank, id);
+	if (r != ERROR_OK)
+		return r;
+	if ((id[0] == 0xFF || id[0] == 0x00) || (id[1] == 0xFF || id[1] == 0x00)) {
+		r = acm32p4_spi_cmd(bank, ACM32P4_CMD_WAKE);
+		if (r != ERROR_OK)
+			return r;
+		alive_sleep(1);
+		r = acm32p4_nor_read_id(bank, id);
+		if (r != ERROR_OK)
+			return r;
+	}
+	info->jedec_id = ((uint32_t)id[0] << 16) | ((uint32_t)id[1] << 8) | id[2];
+	LOG_INFO("acm32p4: JEDEC ID 0x%02x%02x%02x (profile %s)",
+		 id[0], id[1], id[2],
+		 info->profile ? info->profile->name : "?");
+
+	/* 10) QE (non-fatal) — stay in command mode, no XIP */
+	r = acm32p4_nor_quad_enable(bank);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_cs_release(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	info->hw_ready = true;
+	return ERROR_OK;
+}
+
+/* Silence unused-function warnings until Task 3/4 wire them up */
+static void acm32p4_task2_keep(void) __attribute__((unused));
+static void acm32p4_task2_keep(void)
+{
+	(void)acm32p4_hw_init;
+	(void)acm32p4_spi_cmd_addr;
+	(void)acm32p4_nor_wren;
+	(void)acm32p4_nor_wait_busy;
+	(void)acm32p4_xip_setup;
+	(void)acm32p4_xip_disable;
+}
+
+/* Stubs for erase/write/probe — real logic in later tasks */
 static int acm32p4_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
 {
 	(void)bank; (void)first; (void)last;
