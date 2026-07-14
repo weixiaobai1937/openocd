@@ -190,6 +190,21 @@ static int acm32p4_cfg_pin_af(struct target *t, const struct acm32p4_pin *p, uin
 
 /* ---- SPI byte transfer (hardware CS0 inside; software CS via ODATA) ---- */
 
+/* Best-effort: clear TX/RX enable, HW CS0, and sticky status after failed xfer. */
+static void acm32p4_spi_xfer_abort(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t spi = info->spi_base;
+
+	(void)acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, ACM32P4_SPI_TX_CTL_EN, 0);
+	(void)acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, ACM32P4_SPI_RX_CTL_EN, 0);
+	(void)acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+	(void)acm32p4_write32(t, spi + ACM32P4_SPI_STATUS,
+			      ACM32P4_SPI_STATUS_TX_BATCH | ACM32P4_SPI_STATUS_RX_BATCH |
+			      ACM32P4_SPI_STATUS_BATCH);
+}
+
 static int acm32p4_spi_write(struct flash_bank *bank, const uint8_t *buf, uint32_t size)
 {
 	struct acm32p4_flash_bank *info = bank->driver_priv;
@@ -198,6 +213,7 @@ static int acm32p4_spi_write(struct flash_bank *bank, const uint8_t *buf, uint32
 	uint32_t status;
 	int64_t deadline;
 	int r;
+	bool armed = false;
 
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_TX_BATCH);
 	if (r != ERROR_OK)
@@ -217,47 +233,60 @@ static int acm32p4_spi_write(struct flash_bank *bank, const uint8_t *buf, uint32
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, 0, ACM32P4_SPI_TX_CTL_EN);
 	if (r != ERROR_OK)
 		return r;
+	armed = true;
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, 0, ACM32P4_SPI_CS_CS0);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 
 	for (uint32_t i = 0; i < size; i++) {
 		deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
 		while (1) {
 			r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
 			if (r != ERROR_OK)
-				return r;
+				goto fail;
 			if (!(status & ACM32P4_SPI_STATUS_TX_FULL))
 				break;
-			if (timeval_ms() >= deadline)
-				return ERROR_TARGET_TIMEOUT;
+			if (timeval_ms() >= deadline) {
+				r = ERROR_TARGET_TIMEOUT;
+				goto fail;
+			}
 		}
 		r = acm32p4_write32(t, spi + ACM32P4_SPI_DAT, buf[i]);
 		if (r != ERROR_OK)
-			return r;
+			goto fail;
 	}
 
 	deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
 	while (1) {
 		r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
 		if (r != ERROR_OK)
-			return r;
+			goto fail;
 		if (status & ACM32P4_SPI_STATUS_TX_BATCH)
 			break;
-		if (timeval_ms() >= deadline)
-			return ERROR_TARGET_TIMEOUT;
+		if (timeval_ms() >= deadline) {
+			r = ERROR_TARGET_TIMEOUT;
+			goto fail;
+		}
 	}
 
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_TX_BATCH);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_TX_CTL, ACM32P4_SPI_TX_CTL_EN, 0);
 	if (r != ERROR_OK)
-		return r;
-	return acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+		goto fail;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+	if (r != ERROR_OK)
+		goto fail;
+	return ERROR_OK;
+
+fail:
+	if (armed)
+		acm32p4_spi_xfer_abort(bank);
+	return r;
 }
 
 static int acm32p4_spi_read(struct flash_bank *bank, uint8_t *buf, uint32_t size)
@@ -268,6 +297,7 @@ static int acm32p4_spi_read(struct flash_bank *bank, uint8_t *buf, uint32_t size
 	uint32_t status;
 	int64_t deadline;
 	int r;
+	bool armed = false;
 
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_RX_BATCH);
 	if (r != ERROR_OK)
@@ -281,24 +311,27 @@ static int acm32p4_spi_read(struct flash_bank *bank, uint8_t *buf, uint32_t size
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, 0, ACM32P4_SPI_RX_CTL_EN);
 	if (r != ERROR_OK)
 		return r;
+	armed = true;
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, 0, ACM32P4_SPI_CS_CS0);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 
 	for (uint32_t i = 0; i < size; i++) {
 		deadline = timeval_ms() + ACM32P4_SPI_XFER_TIMEOUT_MS;
 		while (1) {
 			r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
 			if (r != ERROR_OK)
-				return r;
+				goto fail;
 			if (!(status & ACM32P4_SPI_STATUS_RX_EMPTY))
 				break;
-			if (timeval_ms() >= deadline)
-				return ERROR_TARGET_TIMEOUT;
+			if (timeval_ms() >= deadline) {
+				r = ERROR_TARGET_TIMEOUT;
+				goto fail;
+			}
 		}
 		r = acm32p4_read32(t, spi + ACM32P4_SPI_DAT, &status);
 		if (r != ERROR_OK)
-			return r;
+			goto fail;
 		buf[i] = (uint8_t)status;
 	}
 
@@ -306,23 +339,33 @@ static int acm32p4_spi_read(struct flash_bank *bank, uint8_t *buf, uint32_t size
 	while (1) {
 		r = acm32p4_read32(t, spi + ACM32P4_SPI_STATUS, &status);
 		if (r != ERROR_OK)
-			return r;
+			goto fail;
 		if (status & ACM32P4_SPI_STATUS_RX_BATCH)
 			break;
-		if (timeval_ms() >= deadline)
-			return ERROR_TARGET_TIMEOUT;
+		if (timeval_ms() >= deadline) {
+			r = ERROR_TARGET_TIMEOUT;
+			goto fail;
+		}
 	}
 
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_RX_BATCH);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_write32(t, spi + ACM32P4_SPI_STATUS, ACM32P4_SPI_STATUS_BATCH);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_RX_CTL, ACM32P4_SPI_RX_CTL_EN, 0);
 	if (r != ERROR_OK)
-		return r;
-	return acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+		goto fail;
+	r = acm32p4_rmw32(t, spi + ACM32P4_SPI_CS, ACM32P4_SPI_CS_CS0, 0);
+	if (r != ERROR_OK)
+		goto fail;
+	return ERROR_OK;
+
+fail:
+	if (armed)
+		acm32p4_spi_xfer_abort(bank);
+	return r;
 }
 
 /* ---- NOR command helpers ---- */
@@ -334,13 +377,16 @@ static int acm32p4_spi_cmd(struct flash_bank *bank, uint8_t cmd)
 	if (r != ERROR_OK)
 		return r;
 	r = acm32p4_spi_write(bank, &cmd, 1);
-	if (r != ERROR_OK)
+	if (r != ERROR_OK) {
+		(void)acm32p4_cs_release(bank);
 		return r;
+	}
 	return acm32p4_cs_release(bank);
 }
 
 /* addr is 24-bit offset relative to flash device, NOT system base.
- * Leaves software CS asserted; caller must acm32p4_cs_release().
+ * Leaves software CS asserted on success; caller must acm32p4_cs_release().
+ * On xfer error, software CS is released here.
  */
 static int acm32p4_spi_cmd_addr(struct flash_bank *bank, uint8_t cmd, uint32_t addr)
 {
@@ -354,7 +400,12 @@ static int acm32p4_spi_cmd_addr(struct flash_bank *bank, uint8_t cmd, uint32_t a
 	r = acm32p4_cs_select(bank);
 	if (r != ERROR_OK)
 		return r;
-	return acm32p4_spi_write(bank, buf, 4);
+	r = acm32p4_spi_write(bank, buf, 4);
+	if (r != ERROR_OK) {
+		(void)acm32p4_cs_release(bank);
+		return r;
+	}
+	return ERROR_OK;
 }
 
 static int acm32p4_nor_wren(struct flash_bank *bank)
@@ -384,11 +435,15 @@ static int acm32p4_nor_read_sr(struct flash_bank *bank, uint8_t idx, uint8_t *va
 		return r;
 	r = acm32p4_spi_write(bank, &cmd, 1);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_spi_read(bank, val, 1);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	return acm32p4_cs_release(bank);
+
+fail:
+	(void)acm32p4_cs_release(bank);
+	return r;
 }
 
 static int acm32p4_nor_wait_busy(struct flash_bank *bank, int timeout_ms)
@@ -420,11 +475,15 @@ static int acm32p4_nor_write_reg(struct flash_bank *bank, uint8_t cmd,
 		return r;
 	r = acm32p4_spi_write(bank, &cmd, 1);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_spi_write(bank, data, len);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	return acm32p4_cs_release(bank);
+
+fail:
+	(void)acm32p4_cs_release(bank);
+	return r;
 }
 
 static int acm32p4_nor_read_id(struct flash_bank *bank, uint8_t id[3])
@@ -437,11 +496,15 @@ static int acm32p4_nor_read_id(struct flash_bank *bank, uint8_t id[3])
 		return r;
 	r = acm32p4_spi_write(bank, &cmd, 1);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	r = acm32p4_spi_read(bank, id, 3);
 	if (r != ERROR_OK)
-		return r;
+		goto fail;
 	return acm32p4_cs_release(bank);
+
+fail:
+	(void)acm32p4_cs_release(bank);
+	return r;
 }
 
 static int acm32p4_nor_reset(struct flash_bank *bank)
@@ -455,6 +518,7 @@ static int acm32p4_nor_reset(struct flash_bank *bank)
 
 /* Dual strategy from FlashPrg.c: 0x31 write SR2, then 0x01 write SR1+SR2.
  * QE failure returns ERROR_OK with info->quad_ok = false.
+ * Fall through to strategy 2 only on timeout or QE still clear.
  */
 static int acm32p4_nor_quad_enable(struct flash_bank *bank)
 {
@@ -487,7 +551,12 @@ static int acm32p4_nor_quad_enable(struct flash_bank *bank)
 			info->quad_ok = true;
 			return ERROR_OK;
 		}
+		/* QE still clear — try strategy 2 */
+	} else if (r != ERROR_TARGET_TIMEOUT) {
+		/* Unrelated transfer/read error: do not fall through */
+		return r;
 	}
+	/* timeout or QE clear → strategy 2 */
 
 	r = acm32p4_nor_read_sr(bank, 1, &buf[0]);
 	if (r != ERROR_OK)
