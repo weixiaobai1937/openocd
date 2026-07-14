@@ -794,19 +794,86 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 	return ERROR_OK;
 }
 
-/* Silence unused-function warnings until Task 3/4 wire them up */
-static void acm32p4_task2_keep(void) __attribute__((unused));
-static void acm32p4_task2_keep(void)
+/* JEDEC density byte is power-of-two capacity exponent (e.g. 0x18 => 16 MiB). */
+static uint32_t acm32p4_size_from_jedec(uint8_t density)
 {
-	(void)acm32p4_hw_init;
+	if (density < 0x10 || density > 0x20)
+		return 0;
+	return 1UL << density;
+}
+
+/* Erase command by device offset — used by Task 4 erase path. */
+static uint8_t acm32p4_erase_cmd_for_offset(uint32_t offset)
+{
+	return (offset < ACM32P4_FINE_REGION) ? ACM32P4_CMD_SE_4K : ACM32P4_CMD_BE_32K;
+}
+
+static uint32_t acm32p4_sector_size_for_offset(uint32_t offset)
+{
+	return (offset < ACM32P4_FINE_REGION) ? ACM32P4_SECTOR_4K : ACM32P4_BLOCK_32K;
+}
+
+/* Count mixed sectors: 4K for [0, FINE), then 32K blocks for the rest. */
+static unsigned int acm32p4_count_sectors(uint32_t size)
+{
+	unsigned int n = 0;
+	uint32_t off = 0;
+
+	while (off < size) {
+		uint32_t ss = acm32p4_sector_size_for_offset(off);
+
+		if (ss > size - off)
+			ss = size - off;
+		n++;
+		off += ss;
+	}
+	return n;
+}
+
+/* Optional XIP so default_flash_read can mmap via bank->base. Non-fatal. */
+static void acm32p4_probe_try_xip(struct flash_bank *bank)
+{
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	struct target *t = bank->target;
+	uint8_t first;
+	int r;
+
+	if (info->quad_ok) {
+		r = acm32p4_xip_setup(bank, ACM32P4_CMD_QREAD, ACM32P4_XIP_QUAD_CFG);
+		if (r != ERROR_OK) {
+			LOG_WARNING("acm32p4: quad XIP setup failed (%d), trying single", r);
+		} else {
+			alive_sleep(1);
+			r = target_read_u8(t, bank->base, &first);
+			if (r == ERROR_OK && first != 0x00)
+				return;
+			LOG_WARNING("acm32p4: quad XIP verify failed, falling back to single");
+		}
+	}
+
+	r = acm32p4_xip_setup(bank, ACM32P4_CMD_FAST_READ, ACM32P4_XIP_SINGLE_CFG);
+	if (r != ERROR_OK) {
+		LOG_WARNING("acm32p4: XIP setup failed (%d); SPI command read remains available", r);
+		return;
+	}
+	alive_sleep(1);
+	r = target_read_u8(t, bank->base, &first);
+	if (r != ERROR_OK || first == 0x00)
+		LOG_WARNING("acm32p4: single XIP verify failed; SPI command read remains available");
+}
+
+/* Silence -Wunused-function until Task 4 wires erase/write. */
+static void acm32p4_task4_keep(void) __attribute__((unused));
+static void acm32p4_task4_keep(void)
+{
 	(void)acm32p4_spi_cmd_addr;
 	(void)acm32p4_nor_wren;
 	(void)acm32p4_nor_wait_busy;
-	(void)acm32p4_xip_setup;
 	(void)acm32p4_xip_disable;
+	(void)acm32p4_erase_cmd_for_offset;
 }
 
-/* Stubs for erase/write/probe — real logic in later tasks */
+/* Stubs for erase/write — real logic in Task 4 */
 static int acm32p4_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
 {
 	(void)bank; (void)first; (void)last;
@@ -824,14 +891,82 @@ static int acm32p4_write(struct flash_bank *bank, const uint8_t *buffer,
 
 static int acm32p4_probe(struct flash_bank *bank)
 {
-	(void)bank;
-	LOG_ERROR("acm32p4: probe not implemented yet");
-	return ERROR_FLASH_OPER_UNSUPPORTED;
+	struct acm32p4_flash_bank *info = bank->driver_priv;
+	uint8_t id[3];
+	uint32_t size, offset;
+	unsigned int i, num_sectors;
+	int r;
+
+	info->probed = false;
+
+	r = acm32p4_hw_init(bank);
+	if (r != ERROR_OK)
+		return r;
+
+	r = acm32p4_nor_read_id(bank, id);
+	if (r != ERROR_OK)
+		return r;
+
+	info->jedec_id = ((uint32_t)id[0] << 16) | ((uint32_t)id[1] << 8) | id[2];
+
+	if ((id[0] == 0x00 || id[0] == 0xFF) || (id[1] == 0x00 || id[1] == 0xFF)) {
+		LOG_ERROR("acm32p4: invalid JEDEC ID 0x%02x%02x%02x", id[0], id[1], id[2]);
+		return ERROR_FAIL;
+	}
+
+	size = acm32p4_size_from_jedec(id[2]);
+	if (!size) {
+		if (bank->size)
+			size = bank->size;
+		else {
+			size = 0x01000000UL;
+			LOG_WARNING("acm32p4: JEDEC density 0x%02x unusable; defaulting size to 16 MiB",
+				    id[2]);
+		}
+	}
+
+	num_sectors = acm32p4_count_sectors(size);
+	if (!num_sectors) {
+		LOG_ERROR("acm32p4: zero sectors for size %" PRIu32, size);
+		return ERROR_FAIL;
+	}
+
+	free(bank->sectors);
+	bank->sectors = calloc(num_sectors, sizeof(struct flash_sector));
+	if (!bank->sectors) {
+		bank->num_sectors = 0;
+		return ERROR_FAIL;
+	}
+
+	offset = 0;
+	for (i = 0; i < num_sectors; i++) {
+		uint32_t ss = acm32p4_sector_size_for_offset(offset);
+
+		if (ss > size - offset)
+			ss = size - offset;
+		bank->sectors[i].offset = offset;
+		bank->sectors[i].size = ss;
+		bank->sectors[i].is_erased = -1;
+		bank->sectors[i].is_protected = 0;
+		offset += ss;
+	}
+
+	bank->num_sectors = num_sectors;
+	bank->size = size;
+	info->size = size;
+	info->probed = true;
+
+	LOG_INFO("ACM32P4 SPI NOR JEDEC 0x%06" PRIx32 " size %" PRIu32,
+		 info->jedec_id, size);
+
+	acm32p4_probe_try_xip(bank);
+	return ERROR_OK;
 }
 
 static int acm32p4_auto_probe(struct flash_bank *bank)
 {
 	struct acm32p4_flash_bank *info = bank->driver_priv;
+
 	if (info->probed)
 		return ERROR_OK;
 	return acm32p4_probe(bank);
