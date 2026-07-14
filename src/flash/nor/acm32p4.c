@@ -646,13 +646,17 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 		return r;
 	alive_sleep(1);
 
-	/* 2) SPI reset: FLM does &= ~bit then |= bit — transplant as-is */
+	/*
+	 * 2) SPI reset (standard AHB RSTR polarity: set=assert, clear=release).
+	 * FLM used clear-then-set which leaves the controller in reset under
+	 * standard polarity; corrected here for the OpenOCD host path.
+	 */
 	rst_bit = 1U << info->spi_rst_bit;
-	r = acm32p4_rmw32(t, info->spi_rst_reg, rst_bit, 0);
+	r = acm32p4_rmw32(t, info->spi_rst_reg, 0, rst_bit);
 	if (r != ERROR_OK)
 		return r;
 	alive_sleep(1);
-	r = acm32p4_rmw32(t, info->spi_rst_reg, 0, rst_bit);
+	r = acm32p4_rmw32(t, info->spi_rst_reg, rst_bit, 0);
 	if (r != ERROR_OK)
 		return r;
 	alive_sleep(1);
@@ -790,6 +794,11 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 	if (r != ERROR_OK)
 		return r;
 
+	/* 11) Match FlashPrg.c Init trailing RCC protect write */
+	r = acm32p4_write32(t, ACM32P4_RCC_PROTECT_REG, 0x51A5);
+	if (r != ERROR_OK)
+		return r;
+
 	info->hw_ready = true;
 	return ERROR_OK;
 }
@@ -797,9 +806,10 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 /* JEDEC density byte is power-of-two capacity exponent (e.g. 0x18 => 16 MiB). */
 static uint32_t acm32p4_size_from_jedec(uint8_t density)
 {
-	if (density < 0x10 || density > 0x20)
+	/* 0x20 would shift by 32 and overflow a 32-bit size field. */
+	if (density < 0x10 || density > 0x1F)
 		return 0;
-	return 1UL << density;
+	return (uint32_t)1U << density;
 }
 
 /* Erase command by device offset — used by Task 4 erase path. */
@@ -951,6 +961,8 @@ static int acm32p4_erase_one(struct flash_bank *bank, unsigned int sector)
 {
 	uint32_t offset = bank->sectors[sector].offset;
 	uint8_t cmd = acm32p4_erase_cmd_for_offset(offset);
+	int timeout_ms = (cmd == ACM32P4_CMD_BE_32K) ?
+		ACM32P4_BE_32K_TIMEOUT_MS : ACM32P4_SE_4K_TIMEOUT_MS;
 	int r;
 
 	r = acm32p4_xip_disable(bank);
@@ -965,7 +977,7 @@ static int acm32p4_erase_one(struct flash_bank *bank, unsigned int sector)
 	r = acm32p4_cs_release(bank);
 	if (r != ERROR_OK)
 		return r;
-	return acm32p4_nor_wait_busy(bank, ACM32P4_NOR_BUSY_TIMEOUT_MS);
+	return acm32p4_nor_wait_busy(bank, timeout_ms);
 }
 
 static int acm32p4_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
