@@ -52,10 +52,11 @@ static const struct acm32p4_hw_profile acm32p4_profile_spi7_ph = {
 
 static const struct acm32p4_hw_profile *acm32p4_find_profile(const char *name)
 {
-	if (!name || !strcmp(name, "spi1_pe"))
-		return &acm32p4_profile_spi1_pe;
-	if (!strcmp(name, "spi7_ph"))
+	/* Default profile: SPI7 + PH2-PH7 (board wiring) */
+	if (!name || !strcmp(name, "spi7_ph"))
 		return &acm32p4_profile_spi7_ph;
+	if (!strcmp(name, "spi1_pe"))
+		return &acm32p4_profile_spi1_pe;
 	return NULL;
 }
 
@@ -83,7 +84,7 @@ FLASH_BANK_COMMAND_HANDLER(acm32p4_flash_bank_command)
 {
 	struct acm32p4_flash_bank *info;
 	const struct acm32p4_hw_profile *profile;
-	const char *pname = "spi1_pe";
+	const char *pname = "spi7_ph";
 
 	if (CMD_ARGC < 6)
 		return ERROR_COMMAND_SYNTAX_ERROR;
@@ -92,7 +93,7 @@ FLASH_BANK_COMMAND_HANDLER(acm32p4_flash_bank_command)
 
 	profile = acm32p4_find_profile(pname);
 	if (!profile) {
-		LOG_ERROR("acm32p4: unknown profile '%s' (use spi1_pe or spi7_ph)", pname);
+		LOG_ERROR("acm32p4: unknown profile '%s' (use spi7_ph or spi1_pe)", pname);
 		return ERROR_COMMAND_SYNTAX_ERROR;
 	}
 
@@ -633,40 +634,34 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 		return ERROR_TARGET_NOT_HALTED;
 	}
 
-	/* 1) RC64M on; CCR1/CCR2 clear */
-	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RC64MCR, 0, BIT(0));
-	if (r != ERROR_OK)
-		return r;
-	alive_sleep(1);
-	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_CCR1, 0);
-	if (r != ERROR_OK)
-		return r;
-	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_CCR2, 0);
-	if (r != ERROR_OK)
-		return r;
-	alive_sleep(1);
-
 	/*
-	 * 2) SPI reset (standard AHB RSTR polarity: set=assert, clear=release).
-	 * FLM used clear-then-set which leaves the controller in reset under
-	 * standard polarity; corrected here for the OpenOCD host path.
+	 * 1) Ensure RC64M oscillator is on.
+	 * Do NOT clear CCR1/CCR2: on a live/PLL target that stops the bus.
 	 */
-	rst_bit = 1U << info->spi_rst_bit;
-	r = acm32p4_rmw32(t, info->spi_rst_reg, 0, rst_bit);
-	if (r != ERROR_OK)
+	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RC64MCR, 0, BIT(0));
+	if (r != ERROR_OK) {
+		LOG_ERROR("acm32p4: failed to enable RC64M");
 		return r;
-	alive_sleep(1);
-	r = acm32p4_rmw32(t, info->spi_rst_reg, rst_bit, 0);
-	if (r != ERROR_OK)
-		return r;
+	}
 	alive_sleep(1);
 
-	/* 3) unlock RCR + enable SYSCFG / EFUSE1 clocks */
+	/* 2) Unlock RCR first so AHB*ENR / AHB*RSTR writes take effect */
 	r = acm32p4_read32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RCR, &rcr);
 	if (r != ERROR_OK)
 		return r;
 	r = acm32p4_write32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_RCR,
 			    (rcr & 0xFFFFFFF0U) | (0xB5U << 8));
+	if (r != ERROR_OK)
+		return r;
+	/* optional protect key used by some ACM32 series */
+	(void)acm32p4_write32(t, ACM32P4_RCC_PROTECT_REG, 0x51A5);
+	alive_sleep(1);
+
+	/* 3) SPI + GPIO clocks before reset pulse */
+	r = acm32p4_rmw32(t, info->spi_clk_en_reg, 0, 1U << info->spi_clk_en_bit);
+	if (r != ERROR_OK)
+		return r;
+	r = acm32p4_rmw32(t, info->gpio_clk_en_reg, 0, info->gpio_clk_en_mask);
 	if (r != ERROR_OK)
 		return r;
 	r = acm32p4_rmw32(t, ACM32P4_RCC_BASE + ACM32P4_RCC_APB2ENR, 0, BIT(0));
@@ -677,13 +672,21 @@ static int acm32p4_hw_init(struct flash_bank *bank)
 		return r;
 	alive_sleep(1);
 
-	/* 4) SPI + GPIO clocks */
-	r = acm32p4_rmw32(t, info->spi_clk_en_reg, 0, 1U << info->spi_clk_en_bit);
+	/*
+	 * 4) SPI reset pulse — ACM32 polarity matches FlashPrg.c SPI_INST_RST:
+	 * clear bit, delay, set bit, delay. Final state has the bit SET
+	 * (observed on HW: SPI7 is usable when AHB3RSTR bit0=1; clearing it
+	 * makes SPI MMIO read as zero).
+	 */
+	rst_bit = 1U << info->spi_rst_bit;
+	r = acm32p4_rmw32(t, info->spi_rst_reg, rst_bit, 0);
 	if (r != ERROR_OK)
 		return r;
-	r = acm32p4_rmw32(t, info->gpio_clk_en_reg, 0, info->gpio_clk_en_mask);
+	alive_sleep(1);
+	r = acm32p4_rmw32(t, info->spi_rst_reg, 0, rst_bit);
 	if (r != ERROR_OK)
 		return r;
+	alive_sleep(1);
 
 	/* 5) pin AF: SCK pulldown, others pullup */
 	r = acm32p4_cfg_pin_af(t, &info->mosi, ACM32P4_GPIO_PULLUP);
@@ -1178,7 +1181,7 @@ static int get_acm32p4_info(struct flash_bank *bank, struct command_invocation *
 
 const struct flash_driver acm32p4_flash = {
 	.name = "acm32p4",
-	.usage = "flash bank <name> acm32p4 <base> <size> 0 0 <target> [spi1_pe|spi7_ph]",
+	.usage = "flash bank <name> acm32p4 <base> <size> 0 0 <target> [spi7_ph|spi1_pe]",
 	.flash_bank_command = acm32p4_flash_bank_command,
 	.erase = acm32p4_erase,
 	.write = acm32p4_write,
