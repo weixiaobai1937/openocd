@@ -11,6 +11,7 @@ noinst_LTLIBRARIES += %D%/libocdflashnor.la
 NOR_DRIVERS = \
 	%D%/aduc702x.c \
 	%D%/aducm360.c \
+	%D%/acm32p4.c \
 	%D%/ambiqmicro.c \
 	%D%/artery.c \
 	%D%/at91sam4.c \
@@ -89,6 +90,7 @@ NOR_DRIVERS = \
 	%D%/hpm_xpi.c
 
 NORHEADERS = \
+	%D%/acm32p4.h \
 	%D%/artery.h \
 	%D%/core.h \
 	%D%/cc3220sf.h \
